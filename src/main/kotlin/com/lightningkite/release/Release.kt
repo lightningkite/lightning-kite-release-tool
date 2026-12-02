@@ -53,10 +53,13 @@ class PublicRelease(
     // What the run learns as it walks the repos, so a later repo sees what the earlier ones just released.
     private val buckets = mutableMapOf<String, MavenRepository>()
     private val current = mutableMapOf<Coordinate, Version>()
-    private val owner = mutableMapOf<Coordinate, String>()
     private val releaseRecords = mutableMapOf<Coordinate, ReleaseRecord>()
     private val publicCatalogs = mutableMapOf<String, List<String>>()
     private val committed = mutableListOf<String>()
+    /** In a plan, the repos walked so far that would release. */
+    private val unreleasedRepos = mutableSetOf<String>()
+    /** Each repo walked so far, with every repo it builds on, directly or not. */
+    private val upstreams = mutableMapOf<String, Set<String>>()
 
     fun release() {
         journal.restore()
@@ -86,9 +89,9 @@ class PublicRelease(
                 try {
                     val planned = plan(repo, modules)
                     if (planned.any { it.decision != null }) anythingToRelease = true
+                    if (planOnly && planned.any { it.decision != null }) unreleasedRepos += repo.name
                     for (module in planned) {
                         current[module.module.coordinate] = module.version
-                        owner[module.module.coordinate] = repo.name
                         module.state.last?.let { releaseRecords[module.module.coordinate] = it.record }
                     }
                     val catalogMissing = latestCatalog(publicCatalogs.getValue(repo.name)) == null
@@ -130,25 +133,24 @@ class PublicRelease(
         publicCatalogs[repo.name] = bucket.read("${catalogDirectory(repo.name)}/maven-metadata.xml")?.let { mavenMetadataVersions(it) }.orEmpty()
         lap("${repo.name}: read catalog versions")
 
-        // A module recorded against an older major of another repo's module must be rebuilt against the new one,
-        // which takes that repo's newer catalog.  Moved before anything is built, the ABI dump included, so
-        // source already adapted to the new major compiles.
-        val upstreamsWithNewMajors = states.flatMap { state ->
-            state.last?.record?.dependencies.orEmpty()
-                .filter { (dependency, recorded) -> current[dependency]?.let { isMajorMove(recorded.version, it.toString()) } == true }
-                .mapNotNull { (dependency, _) -> owner[dependency] }
-        }.toSet()
+        // Every pin moves to the upstream's latest catalog before anything is built, so source that already uses
+        // what an upstream released earlier in this run compiles: a new minor just as much as a new major.
         for (settings in repo.settingsFiles) {
             val text = settings.readText()
-            journal.edit(settings, withPins(text, pins(text).mapValues { (upstream, pinned) ->
-                val released = epochCatalogs(publicCatalogs[upstream].orEmpty())
-                val latest = released.maxOrNull()?.toString()
-                if (latest != null && (Version.parseOrNull(pinned) !in released || upstream in upstreamsWithNewMajors)) latest else pinned
-            }))
+            journal.edit(settings, withPins(text, pins(text).mapValues { (upstream, pinned) -> latestCatalog(publicCatalogs[upstream].orEmpty()) ?: pinned }))
         }
 
         val changed = states.filter { it.ownInputsChanged }
-        if (changed.isNotEmpty()) workspace.gradle(repo.directory, changed.map { it.module.task(abiDumpTask) })
+        // A plan releases nothing, so source that already uses an upstream's unreleased changes compiles only
+        // against that upstream's source.  Only its own upstreams: each included build costs heap.
+        val pinned = repo.settingsFiles.flatMap { pins(it.readText()).keys }
+        upstreams[repo.name] = pinned.flatMap { upstreams[it].orEmpty() + it }.toSet()
+        val included = upstreams.getValue(repo.name).filter { it in unreleasedRepos }
+        // The repos' own heaps are sized for building alone; the metawork composite needs this much too.
+        val upstreamSources = if (included.isEmpty()) listOf() else
+            listOf("-Dorg.gradle.jvmargs=-Xmx6144m -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8") +
+                included.flatMap { listOf("--include-build", workspace.repo(it).directory.path) }
+        if (changed.isNotEmpty()) workspace.gradle(repo.directory, changed.map { it.module.task(abiDumpTask) } + upstreamSources)
         fun abiPath(state: ModuleState) = "${state.module.mavenPath(checkNotNull(state.last).version.toString())}-abi.txt"
         val previousAbi = bucket.readAll(changed.map { abiPath(it) })
         val abiDiffs = changed.associate { state ->

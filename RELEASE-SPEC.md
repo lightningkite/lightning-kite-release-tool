@@ -111,7 +111,7 @@ Run as `./lk`.  No Gradle starts until a module is known to have changed.
 | Command | Does |
 |---|---|
 | `lk plan` | Prints each module a public release would publish: old → new version and why, and for a changed ABI the declarations it touches and a diff file.  Also lists modules built with older build logic.  Leaves no file edited; runs the ABI dump for changed modules, since the bump depends on it. |
-| `lk pin <repo>` | Moves a repo's upstream pins to the latest catalogs, for developing against a new upstream minor. |
+| `lk pin <repo>` | Moves a repo's upstream pins to the latest catalogs, for developing against a new upstream minor (a release does this itself). |
 | `lk release` | **Local, the default.**  Publishes changed modules to mavenLocal at `local` (see "Local mode"). |
 | `lk release --public` | The real release to LK Maven. |
 | `--rebuild <repo\|module>[,…]` | Adds a patch release for modules that are otherwise unchanged.  A name that matches nothing is an error. |
@@ -130,12 +130,12 @@ reactive, kiteui, lightning-server-kiteui, lightning-bot (own bucket), human-rel
 ### Per repo
 
 1. Hash every module; fetch the release records in batches.  Nothing changed and no dependency major → next repo.
-2. If a module was recorded against an older major of another repo's module, move that repo's catalog pin in
-   `settings.gradle.kts` to its latest catalog.  This happens before anything is built, so source already adapted
-   to the new major compiles.  A pin whose catalog was never published, or was published before this tool (below epoch 1), also moves to the
-   latest.
+2. Move every catalog pin in `settings.gradle.kts` to the upstream's latest catalog.  This happens before anything
+   is built, so source already using what an upstream released earlier in the run compiles, a new minor as much as
+   a new major.  A moved pin alone releases nothing: it is build logic, not an input.
 3. Run Gradle once to dump the ABI of the own-changed modules; diff; choose versions in dependency order so bumps
-   cascade.
+   cascade.  In `lk plan`, nothing earlier in the run was released, so this build also gets `--include-build` for
+   each earlier repo that would release, and compiles against its source.
 4. Write the new versions into the modules' `gradle.properties`.
 5. `--public`: run Gradle once to test and publish exactly those modules, plus the repo catalog, into
    `build/staging-repo`; stop if a target was lost (below); run Gradle again to publish the same into mavenLocal,

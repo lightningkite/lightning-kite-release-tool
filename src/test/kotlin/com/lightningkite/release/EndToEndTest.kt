@@ -55,12 +55,12 @@ class EndToEndTest {
     private var output = listOf<String>()
     private var gradleRuns = 0
 
-    private fun release(public: Boolean, tests: Boolean = public, rebuild: Set<String> = setOf(), only: Set<String> = setOf(), dropTargets: Boolean = false) {
+    private fun release(public: Boolean, tests: Boolean = public, rebuild: Set<String> = setOf(), only: Set<String> = setOf(), dropTargets: Boolean = false, planOnly: Boolean = false) {
         val printed = ByteArrayOutputStream()
         val stdout = System.out
         System.setOut(PrintStream(printed, true))
         try {
-            if (public) PublicRelease(workspace, tests = tests, rebuild = rebuild, only = only, dropTargets = dropTargets, planOnly = false).release()
+            if (public) PublicRelease(workspace, tests = tests, rebuild = rebuild, only = only, dropTargets = dropTargets, planOnly = planOnly).release()
             else LocalRelease(localWorkspace, tests = tests, rebuild = rebuild).release()
         } finally {
             System.setOut(stdout)
@@ -247,19 +247,26 @@ class EndToEndTest {
         assertEquals("1000.0.1", latest("com.lightningkite.stack:up-catalog"))
         assertEquals("1000.0.1", latest("com.lightningkite:stack-catalog"))
 
-        // An addition is a minor.
+        // An addition is a minor.  A downstream repo already using it is planned against the upstream's source, and
+        // released in the same run against the catalog that run just published.
         write("up/base/src/main/kotlin/Base.kt", "package up\n\nclass Base {\n    fun a(): Int = 2\n    fun b(): Int = 3\n}")
+        write("down/app/src/main/kotlin/App.kt", "package down\n\nclass App {\n    fun n(): Int = up.Base().a() + up.Base().b()\n}")
         commit(up)
+        commit(down)
+        release(public = true, planOnly = true)
+        assertTrue(output.any { it.startsWith("  com.example.down:app 1000.0.0 → 1000.0.1: ") }, output.joinToString("\n"))
+        assertEquals("1000.0.1", latest("com.example.up:base"), "a plan releases nothing")
         release(public = true)
         assertEquals("1000.1.0", latest("com.example.up:base"))
         assertEquals(listOf("1000.0.0"), versions("com.example.up:util"))
+        assertEquals("1000.1.0", pin())
+        assertEquals("1000.0.1", latest("com.example.down:app", downBucket))
         assertEquals("1000.1.0", latest("com.lightningkite.stack:up-catalog"))
         assertEquals("1000.1.0", latest("com.lightningkite:stack-catalog"))
 
         // A binary break is a major, which cascades: through `api` as a major, through `implementation` as a patch.
         write("up/base/src/main/kotlin/Base.kt", "package up\n\nclass Base {\n    fun a(extra: Int = 0): Int = 2 + extra\n    fun b(): Int = 3\n}")
         commit(up)
-        val pinBefore = pin()
         release(public = true)
         val abiDiff = tool.resolve("build/lk-output/abi/com.example.up/base.diff")
         assertTrue(output.any { it == "    removed or changed in Base; added in Base: $abiDiff" }, output.joinToString("\n"))
@@ -269,7 +276,6 @@ class EndToEndTest {
         assertEquals("1000.0.1", latest("com.example.up:impl"))
         assertEquals("1001.0.0", latest("com.example.down:app", downBucket))
         assertEquals(listOf("1000.0.0"), versions("com.example.down:solo", downBucket))
-        assertEquals("1000.0.0", pinBefore, "upstream patches and minors never moved the pin")
         assertEquals("1001.0.0", latest("com.lightningkite.stack:up-catalog"))
         assertEquals("1001.0.0", pin())
         assertEquals("1001.0.0", latest("com.lightningkite.stack:down-catalog", downBucket))
