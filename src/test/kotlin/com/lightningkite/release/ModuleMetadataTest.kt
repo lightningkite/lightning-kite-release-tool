@@ -3,7 +3,9 @@ package com.lightningkite.release
 import java.io.File
 import java.nio.file.Files
 import kotlin.test.Test
+import kotlin.test.assertContains
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 
 class ModuleMetadataTest {
     private val repository: File = Files.createTempDirectory("published").toFile()
@@ -93,5 +95,29 @@ class ModuleMetadataTest {
             ),
             publishedDependencies(repository, module, "1.0.0-local"),
         )
+    }
+
+    @Test
+    fun targetThatWasNotPublished() {
+        fun pointer(target: String) = """{"name":"x","attributes":{"org.gradle.category":"library","org.gradle.usage":"kotlin-api"},"available-at":{"url":"../../kmp-$target/local/kmp-$target-local.module","group":"com.example","module":"kmp-$target","version":"local"}}"""
+        // iosarm64 is named twice, as Gradle does (api, runtime and metadata pointers), and must be reported once.
+        write("com/example/kmp/local/kmp-local.module", metadata(pointer("jvm"), pointer("iosarm64"), pointer("iosarm64")))
+        write(
+            "com/example/kmp-jvm/local/kmp-jvm-local.module",
+            metadata(
+                variant("java-api", dependency("org.jetbrains.kotlinx:kotlinx-coroutines-core", "1.11.0")),
+                variant("java-runtime", dependency("org.jetbrains.kotlinx:kotlinx-coroutines-core", "1.11.0")),
+            ),
+        )
+        val module = Module(repository.resolve("kmp"), ":kmp", "com.example", Version(1, 0, 0), emptySet())
+        val message = assertFailsWith<IllegalStateException> { publishedDependencies(repository, module, "local") }.message.orEmpty()
+        assertContains(message, "kmp-iosarm64-local.module, which doesn't exist")
+
+        val missing = mutableListOf<String>()
+        assertEquals(
+            mapOf("org.jetbrains.kotlinx:kotlinx-coroutines-core" to Dependency("1.11.0", Scope.Api)),
+            publishedDependencies(repository, module, "local") { missing += it },
+        )
+        assertEquals(listOf("kmp-iosarm64"), missing)
     }
 }

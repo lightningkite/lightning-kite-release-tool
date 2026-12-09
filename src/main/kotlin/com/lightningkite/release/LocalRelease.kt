@@ -90,7 +90,12 @@ class LocalRelease(private val workspace: Workspace, private val tests: Boolean,
             val abi = readAbiDump(module)
             val previous = previousAbi.getValue(module)
             if (previous == null || abiDiff(previous, abi, module.experimentalTargets).change == AbiChange.Broken) broken += module.coordinate
-            recordFile(module).writeText(ReleaseRecord(hashes.getValue(module), buildLogicHash, gitCommit = null, publishedDependencies(mavenLocal, module, "local")).render())
+            // A target this machine can't build (iOS with a cinterop, off a Mac) isn't published, though the root module
+            // still names it.  Locally that only matters to builds for that target, so it is skipped with a note.
+            val dependencies = publishedDependencies(mavenLocal, module, "local") { artifact ->
+                println("  ${module.coordinate}: $artifact wasn't built on this machine, so it isn't in mavenLocal")
+            }
+            recordFile(module).writeText(ReleaseRecord(hashes.getValue(module), buildLogicHash, gitCommit = null, dependencies).render())
             abiFile(module).writeText(abi)
         }
         println("${repo.name}: published to mavenLocal ${toBuild.joinToString { it.artifact }.ifEmpty { "its catalog" }}")

@@ -57,13 +57,23 @@ private class TargetDependencies(val api: Map<Coordinate, String>, val runtime: 
  *
  * Not seen: dependencies whose version a BOM supplies, and KSP processors, which aren't dependencies of the
  * published module at all.
+ *
+ * A target the root module points at but that wasn't published is an error, unless [onMissingTarget] is given: then
+ * it is told the target's artifact and the target is skipped.  Gradle leaves such a target behind when it can't build
+ * it on this machine, such as an iOS target with a cinterop off a Mac.
  */
-fun publishedDependencies(repository: File, module: Module, version: String): Map<Coordinate, Dependency> {
+fun publishedDependencies(repository: File, module: Module, version: String, onMissingTarget: ((artifact: String) -> Unit)? = null): Map<Coordinate, Dependency> {
     val rootFile = repository.resolve("${module.mavenPath(version)}.module")
     check(rootFile.isFile) { "${module.gradlePath} was published, but $rootFile doesn't exist; its artifact must be named after its directory" }
     fun variants(file: File) = json.decodeFromString<ModuleMetadata>(file.readText()).variants
     // A plain JVM module is its own only target.
     val targetFiles = variants(rootFile).mapNotNull { it.availableAt?.url }.distinct().map { rootFile.parentFile.resolve(it).normalize() }.ifEmpty { listOf(rootFile) }
+        .filter { file ->
+            if (file.isFile || onMissingTarget == null) return@filter true
+            // `…/client-iosarm64/1000.0.0/client-iosarm64-1000.0.0.module`
+            onMissingTarget(file.parentFile.parentFile.name)
+            false
+        }
 
     val targets = targetFiles.map { file ->
         check(file.isFile) { "${module.gradlePath}: $rootFile points at $file, which doesn't exist" }
