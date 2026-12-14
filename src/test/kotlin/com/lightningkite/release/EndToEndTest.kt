@@ -51,7 +51,7 @@ class EndToEndTest {
 
     private fun write(path: String, text: String) = work.resolve(path).apply { parentFile.mkdirs() }.writeText(text.trimIndent() + "\n")
 
-    /** What the last release printed.  Gradle's own output goes to `build/lk-output/gradle.log`, not here. */
+    /** What the last release printed, verbosely.  Gradle's own output goes to `build/lk-output/gradle.log`, not here. */
     private var output = listOf<String>()
     private var gradleRuns = 0
 
@@ -59,6 +59,8 @@ class EndToEndTest {
         val printed = ByteArrayOutputStream()
         val stdout = System.out
         System.setOut(PrintStream(printed, true))
+        // Verbose prints each Gradle command, which is how runs are counted.
+        level = Level.Verbose
         try {
             if (public) PublicRelease(workspace, tests = tests, rebuild = rebuild, only = only, dropTargets = dropTargets, planOnly = planOnly).release()
             else LocalRelease(localWorkspace, tests = tests, rebuild = rebuild).release()
@@ -230,7 +232,7 @@ class EndToEndTest {
         assertEquals("1000.0.0", Catalog.parse(bucket.resolve("com/lightningkite/stack/up-catalog/1000.0.0/up-catalog-1000.0.0.toml").readText()).versions()["com.example.up:base"])
         assertEquals(listOf("1000.0.0"), versions("com.example.up:base"))
         assertEquals(upCommit, git(up, "rev-parse", "HEAD"))
-        assertTrue(output.any { it == "up: released no modules, and up-catalog 1000.0.0" })
+        assertTrue(output.any { it.endsWith("up: released no modules, and up-catalog 1000.0.0") })
         assertEquals(stackBefore, versions("com.lightningkite:stack-catalog"))
 
         // A change that leaves the ABI alone is a patch of that module only.
@@ -271,6 +273,10 @@ class EndToEndTest {
         val abiDiff = tool.resolve("build/lk-output/abi/com.example.up/base.diff")
         assertTrue(output.any { it == "    removed or changed in Base; added in Base: $abiDiff" }, output.joinToString("\n"))
         assertTrue("- \tpublic final fun a ()I" in abiDiff.readText(), abiDiff.readText())
+        // The summary names each major's cause.
+        assertTrue(output.any { it.trim().startsWith("MAJOR") && " base " in it }, output.joinToString("\n"))
+        assertTrue(output.any { "↳ ABI lines removed or changed" in it }, output.joinToString("\n"))
+        assertTrue(output.any { "↳ api dependency com.example.up:base 1000.1.0 → 1001.0.0" in it }, output.joinToString("\n"))
         assertEquals("1001.0.0", latest("com.example.up:base"))
         assertEquals("1001.0.0", latest("com.example.up:util"))
         assertEquals("1000.0.1", latest("com.example.up:impl"))
@@ -288,7 +294,8 @@ class EndToEndTest {
         write("up/impl/src/main/kotlin/Impl.kt", "package up\n\nclass Impl {\n    fun n(): Int = Base().renamed()\n}")
         commit(up)
         val stackBeforeBreak = versions("com.lightningkite:stack-catalog")
-        assertFails { release(public = true) }
+        val compileFailure = assertFailsWith<UserError> { release(public = true) }
+        assertTrue(compileFailure.message!!.lines().any { it.startsWith("  e: ") }, compileFailure.message)
         assertEquals("1002.0.0", latest("com.example.up:base"))
         assertEquals("1001.0.0", latest("com.example.down:app", downBucket))
         assertEquals(stackBeforeBreak, versions("com.lightningkite:stack-catalog"))
@@ -307,7 +314,8 @@ class EndToEndTest {
         commit(up)
         val implBefore = versions("com.example.up:impl")
         val commitBefore = git(up, "rev-parse", "HEAD")
-        assertFails { release(public = true) }
+        val testFailure = assertFailsWith<UserError> { release(public = true) }
+        assertTrue("works() FAILED" in testFailure.message!!, testFailure.message)
         assertEquals(implBefore, versions("com.example.up:impl"))
         assertEquals(commitBefore, git(up, "rev-parse", "HEAD"))
         assertTrue(git(up, "status", "--porcelain").isEmpty())
@@ -397,14 +405,15 @@ class EndToEndTest {
         val runsBeforeRepeat = gradleRuns
         release(public = false)
         assertEquals(runsBeforeRepeat, gradleRuns)
-        assertEquals(listOf("Nothing to release.", ""), output, "nothing about unchanged modules")
+        assertTrue(output.any { "Nothing to release." in it }, output.joinToString("\n"))
+        assertEquals(setOf(), builtLocally(), "nothing about unchanged modules")
 
         // A change that leaves the ABI alone builds the module and the siblings that depend on it, but no other repo.
         write("up/base/src/main/kotlin/Base.kt", "package up\n\nclass Base {\n    fun renamed(): Int = 10\n    fun b(): Int = 3\n}")
         release(public = false)
         assertEquals(setOf("com.example.up:base", "com.example.up:util", "com.example.up:impl"), builtLocally())
         assertTrue(output.any { it == "  com.example.up:util → local: com.example.up:base is built too" }, output.joinToString("\n"))
-        assertFalse(output.any { it.startsWith("stack:") }, "the stack catalog lists what it did")
+        assertFalse(output.any { "stack: published" in it }, "the stack catalog lists what it did")
 
         // A break also builds what other repos built on it.
         write("up/base/src/main/kotlin/Base.kt", "package up\n\nclass Base {\n    fun renamed(extra: Int = 0): Int = 10 + extra\n    fun b(): Int = 3\n}")
@@ -424,7 +433,7 @@ class EndToEndTest {
         mavenLocal.resolve("com/lightningkite/stack/up-catalog/local").deleteRecursively()
         release(public = false)
         assertEquals(setOf(), builtLocally())
-        assertTrue(output.any { it == "up: published to mavenLocal its catalog" }, output.joinToString("\n"))
+        assertTrue(output.any { it.endsWith("up: published to mavenLocal its catalog") }, output.joinToString("\n"))
         assertTrue(mavenLocal.resolve(catalogFile("up", "local")).isFile)
 
         // A module added to a repo is a new entry of the stack catalog.

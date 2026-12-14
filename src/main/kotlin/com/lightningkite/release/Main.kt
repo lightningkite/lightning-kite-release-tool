@@ -44,7 +44,8 @@ fun plan(rebuild: String = "", only: String = "", buckets: File? = null) =
     "Publishes changed modules: into mavenLocal at version `local` (reading no bucket), or with --public for real (tests, upload, a commit; never a push).  " +
         "--rebuild <repos or modules, comma-separated> releases them although unchanged.  --tests runs the tests; a public release runs them unless --tests false.  " +
         "Public only: --only <repos, comma-separated> releases just those, and refuses if an earlier repo has changes to release first; it publishes no stack catalog.  " +
-        "--dropTargets lets a release go out without a Kotlin Multiplatform target its last release had.  --buckets <directory> rehearses without S3."
+        "--dropTargets lets a release go out without a Kotlin Multiplatform target its last release had.  --buckets <directory> rehearses without S3.  " +
+        "Every command takes --quiet, --verbose or --debug."
 )
 fun release(public: Boolean = false, tests: Boolean = public, rebuild: String = "", only: String = "", dropTargets: Boolean = false, buckets: File? = null) {
     if (public) {
@@ -75,20 +76,24 @@ fun docs(repo: String, buckets: File? = null) {
     val workspace = workspace(buckets)
     val target = workspace.repo(repo)
     val modules = discoverModules(target.directory)
-    workspace.gradle(target.directory, modules.map { it.task("dokkaGeneratePublicationHtml") })
+    workspace.gradle(target.directory, "Dokka", modules.map { it.task("dokkaGeneratePublicationHtml") })
     workspace.open(target.bucket, forWriting = true).use { bucket ->
         for (module in modules) println("${module.coordinate}: docs at ${uploadDocs(bucket, module)}")
     }
 }
 
 /**
- * Every command also takes `--buckets <directory>` to rehearse without S3.  `LK_GRADLE_ARGS` adds arguments to
- * every Gradle run the tool starts.
+ * Every command also takes `--buckets <directory>` to rehearse without S3, and `--quiet`, `--verbose` or `--debug`
+ * to print less or more.  `LK_GRADLE_ARGS` adds arguments to every Gradle run the tool starts.
  */
 fun main(arguments: Array<String>) {
+    // Claude: kotliner-cli has no options shared by every command, so the level is taken out before it parses.
+    val levels = mapOf("--quiet" to Level.Quiet, "--verbose" to Level.Verbose, "--debug" to Level.Debug)
+    arguments.lastOrNull { it in levels }?.let { level = levels.getValue(it) }
     lap("started")
     try {
-        cliReturning(arguments, available = listOf(::plan, ::release, ::pin, ::epoch, ::docs), useInteractive = false)
+        cliReturning(arguments.filter { it !in levels }.toTypedArray(), available = listOf(::plan, ::release, ::pin, ::epoch, ::docs), useInteractive = false)
+        reportProblems()
         lap("done")
         // Netty's global executor thread would keep the process alive for another second.
         exitProcess(0)
@@ -96,8 +101,20 @@ fun main(arguments: Array<String>) {
         exitProcess(2)
     } catch (e: InvocationTargetException) {
         val cause = e.cause ?: throw e
-        if (cause !is UserError) throw cause
-        System.err.println(cause.message)
+        status("")
+        reportProblems()
+        System.err.println("\n${badge("FAILED", 41)} ${dim("(${sinceStart().short()})")}")
+        if (cause is UserError) System.err.println(red(cause.message.orEmpty())) else cause.printStackTrace()
         exitProcess(1)
     }
+}
+
+/** Writes the problems report, if there were any warnings, and says where it is. */
+private fun reportProblems() {
+    if (problems.isEmpty()) return
+    val file = File("build/lk-output/problems-report.txt").absoluteFile
+    writeProblemsReport(file)
+    val distinct = problems.distinct()
+    val bySource = distinct.groupingBy { it.first }.eachCount().entries.joinToString { (source, count) -> "$source $count" }
+    log(Level.Quiet, yellow("\n⚠ ${distinct.size} warnings ($bySource): $file"))
 }

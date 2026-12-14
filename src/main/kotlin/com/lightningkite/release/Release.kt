@@ -12,12 +12,12 @@ fun readAbiDump(module: Module): String {
 }
 
 /** Publishes `stack-catalog` and `stack-bom` at [version] from [merged], running [tasks] in the stack project. */
-fun publishStackProject(workspace: Workspace, merged: Catalog, version: String, tasks: List<String>) {
+fun publishStackProject(workspace: Workspace, step: String, merged: Catalog, version: String, tasks: List<String>) {
     val build = workspace.stackProject.resolve("build").apply { mkdirs() }
     // The catalog names its own BOM, so an app has one version to change.
     build.resolve("stack.versions.toml").writeText(merged.copy(libraries = merged.libraries + ("stack-bom" to Catalog.Library(stackBom, version))).toToml())
     build.resolve("stack-bom.txt").writeText(merged.versions().entries.joinToString("\n") { (coordinate, moduleVersion) -> "$coordinate:$moduleVersion" })
-    workspace.gradle(workspace.stackProject, tasks + "-PstackVersion=$version")
+    workspace.gradle(workspace.stackProject, step, tasks + "-PstackVersion=$version")
 }
 
 /** What is known about a module before anything is decided. */
@@ -26,8 +26,11 @@ private class ModuleState(val module: Module, val last: Release?, val inputsHash
     val ownInputsChanged: Boolean get() = last != null && last.record.inputsHash != inputsHash
 }
 
-/** What a run does with a module.  [decision] is null when it is unchanged since its last release. */
-private class Planned(val state: ModuleState, val decision: Decision?) {
+/**
+ * What a run does with a module.  [decision] is null when it is unchanged since its last release.  [abi] is null
+ * when its own inputs are unchanged.
+ */
+private class Planned(val state: ModuleState, val decision: Decision?, val abi: AbiDiff?) {
     val module: Module get() = state.module
 
     /** The version everything else should now use. */
@@ -56,6 +59,9 @@ class PublicRelease(
     private val releaseRecords = mutableMapOf<Coordinate, ReleaseRecord>()
     private val publicCatalogs = mutableMapOf<String, List<String>>()
     private val committed = mutableListOf<String>()
+    /** What was released, or in a plan would be, by repo, for the summary at the end. */
+    private val summary = mutableMapOf<String, List<Planned>>()
+    private var stackVersion: String? = null
     /** In a plan, the repos walked so far that would release. */
     private val unreleasedRepos = mutableSetOf<String>()
     /** Each repo walked so far, with every repo it builds on, directly or not. */
@@ -85,9 +91,12 @@ class PublicRelease(
         }
         try {
             var anythingToRelease = false
-            for ((repo, modules) in walked) {
+            for ((index, entry) in walked.withIndex()) {
+                val (repo, modules) = entry
+                log(Level.Normal, "\n${bold(cyan("▸ ${repo.name}"))} ${dim("(${index + 1}/${walked.size})")}")
                 try {
                     val planned = plan(repo, modules)
+                    if (planOnly && planned.any { it.decision != null }) summary[repo.name] = planned.filter { it.decision != null }
                     if (planned.any { it.decision != null }) anythingToRelease = true
                     if (planOnly && planned.any { it.decision != null }) unreleasedRepos += repo.name
                     for (module in planned) {
@@ -111,10 +120,9 @@ class PublicRelease(
             }
             // Repos that weren't walked may be built against an older major of what this run released, which
             // publishStack can't see.
-            if (only.isNotEmpty()) println("stack: not published with --only; a run without it publishes it")
+            if (only.isNotEmpty()) log(Level.Normal, "\nstack: not published with --only; a run without it publishes it")
             else if (!planOnly) publishStack()
-            if (!anythingToRelease) println("Nothing to release.")
-            if (committed.isNotEmpty()) println("Release commits to push: ${committed.joinToString()}")
+            printSummary(anythingToRelease)
         } finally {
             buckets.values.forEach { it.close() }
             lap("closed buckets")
@@ -150,7 +158,7 @@ class PublicRelease(
         val upstreamSources = if (included.isEmpty()) listOf() else
             listOf("-Dorg.gradle.jvmargs=-Xmx6144m -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8") +
                 included.flatMap { listOf("--include-build", workspace.repo(it).directory.path) }
-        if (changed.isNotEmpty()) workspace.gradle(repo.directory, changed.map { it.module.task(abiDumpTask) } + upstreamSources)
+        if (changed.isNotEmpty()) workspace.gradle(repo.directory, "ABI dump of ${changed.size} changed modules", changed.map { it.module.task(abiDumpTask) } + upstreamSources)
         fun abiPath(state: ModuleState) = "${state.module.mavenPath(checkNotNull(state.last).version.toString())}-abi.txt"
         val previousAbi = bucket.readAll(changed.map { abiPath(it) })
         val abiDiffs = changed.associate { state ->
@@ -182,18 +190,21 @@ class PublicRelease(
             return (decisions[dependency]?.version ?: checkNotNull(sibling.last).version).toString()
         }
         states.forEach { currentVersion(it.module.coordinate) }
-        val planned = states.map { Planned(it, decisions[it.module.coordinate]) }
+        val planned = states.map { Planned(it, decisions[it.module.coordinate], abiDiffs[it.module.coordinate]) }
 
         for (module in planned) {
             val decision = module.decision ?: continue
-            println("  ${module.module.coordinate} ${module.state.last?.version ?: "(new)"} → ${module.version}: ${decision.causes.joinToString("; ")}")
-            val diff = abiDiffs[module.module.coordinate]
-            if (diff != null && diff.change != AbiChange.None) println("    ${diff.summary()}: ${abiDiffFile(module.module)}")
+            val last = module.state.last?.version
+            val to = colorOf(last?.let { module.version.bumpFrom(it) })(module.version.toString())
+            log(Level.Normal, "  ${module.module.coordinate} ${last ?: "(new)"} → $to: ${decision.causes.joinToString("; ") { it.text }}")
+            val diff = module.abi
+            if (diff != null && diff.change != AbiChange.None) log(Level.Normal, dim("    ${diff.summary()}: ${abiDiffFile(module.module)}"))
         }
+        if (planned.all { it.decision == null }) log(Level.Normal, dim("  unchanged"))
         val buildLogicHash = buildLogicHash(repo.directory)
         val olderBuildLogic = planned.filter { it.decision == null && it.state.last?.record?.buildLogicHash != buildLogicHash }
         if (planOnly && olderBuildLogic.isNotEmpty()) {
-            println("  ${repo.name}: built with older build logic: ${olderBuildLogic.joinToString { it.module.artifact }}; `--rebuild` releases them anyway")
+            warn("${repo.name}: built with older build logic: ${olderBuildLogic.joinToString { it.module.artifact }}; `--rebuild` releases them anyway")
         }
         return planned
     }
@@ -216,7 +227,8 @@ class PublicRelease(
         }
 
         val staging = repo.directory.resolve("build/staging-repo").apply { deleteRecursively() }
-        workspace.gradle(repo.directory, buildList {
+        val step = "${if (tests) "Tests and build" else "Build"} of ${toPublish.size} modules"
+        workspace.gradle(repo.directory, step, buildList {
             // What the rolling deploy before this tool ran: the `test` task of JVM modules.  Kotlin Multiplatform
             // modules have no task of that name, and their tests (browser, simulator) were never part of a release.
             if (tests) for (module in toPublish) if (module.module.directory.resolve("src/test").isDirectory) add(module.module.task("test"))
@@ -248,7 +260,7 @@ class PublicRelease(
         }
         // So the machine that released can build against it straight away.  Only after the check: builds here
         // resolve mavenLocal first, so a refused release left there would shadow the real one for good.
-        workspace.gradle(repo.directory, toPublish.map { it.module.task("publishToMavenLocal") } + ":publishCatalogPublicationToMavenLocal" + "-PcatalogVersion=$catalogVersion")
+        workspace.gradle(repo.directory, "Publish to mavenLocal", toPublish.map { it.module.task("publishToMavenLocal") } + ":publishCatalogPublicationToMavenLocal" + "-PcatalogVersion=$catalogVersion")
 
         // Hashed again because this release may have moved pins, which are part of the build logic.
         val buildLogicHash = buildLogicHash(repo.directory)
@@ -269,15 +281,55 @@ class PublicRelease(
             committed += repo.name
         }
         val commit = exec(repo.directory, "git", "rev-parse", "HEAD")
-        println("${repo.name}: uploading ${released.size} modules")
+        status(cyan("  … Uploading ${released.size} modules to ${repo.bucket}"))
         val bucket = buckets.getValue(repo.bucket)
         bucket.uploadStaged(staging)
         // Last, so a record only exists for a release whose files are all uploaded.
         bucket.put(recordFiles(commit))
+        status("")
         publicCatalogs[repo.name] = catalogs + catalogVersion
-        println("${repo.name}: released ${released.joinToString().ifEmpty { "no modules" }}, and ${repo.name}-catalog $catalogVersion")
+        if (toPublish.isNotEmpty()) summary[repo.name] = toPublish
+        log(Level.Normal, "${green("✔")} ${repo.name}: released ${released.joinToString().ifEmpty { "no modules" }}, and ${repo.name}-catalog $catalogVersion")
         for ((module, record) in records) releaseRecords[module.module.coordinate] = record
         lap("${repo.name}: published")
+    }
+
+    /**
+     * Prints every version change of the run by repo, with what caused each major, under a banner that says how
+     * the run ended.
+     */
+    private fun printSummary(anythingToRelease: Boolean) {
+        val modules = summary.values.sumOf { it.size }
+        val headline = when {
+            !anythingToRelease -> "${badge("UP TO DATE", 42)} Nothing to release."
+            planOnly -> "${badge("PLAN", 44)} Would release $modules modules in ${summary.size} repos."
+            else -> "${badge("RELEASED", 42)} $modules modules in ${summary.size} repos."
+        }
+        log(Level.Quiet, "\n$headline ${dim("(${sinceStart().short()})")}")
+        val width = summary.values.flatten().maxOfOrNull { it.module.artifact.length } ?: 0
+        val versionWidth = summary.values.flatten().maxOfOrNull { it.state.last?.version?.toString()?.length ?: 0 } ?: 0
+        for ((repo, planned) in summary) {
+            log(Level.Quiet, "\n  ${bold(repo)}")
+            for (module in planned) {
+                val last = module.state.last?.version
+                val bump = last?.let { module.version.bumpFrom(it) }
+                val label = when (bump) {
+                    null -> "new  "
+                    Bump.Major -> "MAJOR"
+                    Bump.Minor -> "minor"
+                    Bump.Patch -> "patch"
+                }
+                val color = colorOf(bump)
+                log(Level.Quiet, "    ${color(label)}  ${module.module.artifact.padEnd(width)}  ${dim((last?.toString() ?: "").padStart(versionWidth))} → ${color(module.version.toString())}")
+                if (bump != Bump.Major) continue
+                // Claude: a hand-written major has only the cause "written but not released", which is the major one.
+                for (cause in checkNotNull(module.decision).causes.filter { it.bump == Bump.Major }) log(Level.Quiet, "           ${red("↳")} ${cause.text}")
+                val abi = module.abi
+                if (abi != null && abi.change == AbiChange.Broken) log(Level.Quiet, dim("             ${abi.summary()}"))
+            }
+        }
+        stackVersion?.let { log(Level.Quiet, "\n  ${bold("stack-catalog")} ${green(it)}  ${dim("put this version into the apps' settings.gradle.kts")}") }
+        if (committed.isNotEmpty()) log(Level.Quiet, "\n  Release commits to push: ${bold(committed.joinToString())}")
     }
 
     /** Each module's newest release that has a release record, read in as few round trips as possible. */
@@ -311,12 +363,12 @@ class PublicRelease(
         val bucket = buckets.getValue(workspace.stackBucket)
         val merged = mergeCatalogs(workspace.repos.map { repo ->
             val version = latestCatalog(publicCatalogs[repo.name].orEmpty())
-                ?: return println("stack: ${repo.name} has no released catalog yet, so no stack catalog")
+                ?: return warn("stack: ${repo.name} has no released catalog yet, so no stack catalog")
             val file = catalogFile(repo.name, version)
             Catalog.parse(checkNotNull(buckets.getValue(repo.bucket).read(file)) { "$file is missing" })
         })
         val stale = releaseRecords.filterValues { record -> dependencyCauses(record) { current[it]?.toString() }.isNotEmpty() }
-        if (stale.isNotEmpty()) return println("stack: not published; still built against older majors: ${stale.keys.joinToString()}")
+        if (stale.isNotEmpty()) return warn("stack: not published; still built against older majors: ${stale.keys.joinToString()}")
 
         val published = bucket.read("$stackCatalogDirectory/maven-metadata.xml")?.let { mavenMetadataVersions(it) }.orEmpty()
         val previous = latestCatalog(published)?.let { bucket.read(stackCatalogFile(it)) }
@@ -327,9 +379,21 @@ class PublicRelease(
         val version = nextCatalogVersion(published, bump).toString()
         val staging = workspace.stackProject.resolve("build/staging-repo").apply { deleteRecursively() }
         // Also into mavenLocal, so the machine that released can build against it straight away.
-        publishStackProject(workspace, merged, version, listOf("publishAllPublicationsToStagingRepository", "publishToMavenLocal"))
+        log(Level.Normal, "\n${bold(cyan("▸ stack"))}")
+        publishStackProject(workspace, "Build of stack-catalog and stack-bom", merged, version, listOf("publishAllPublicationsToStagingRepository", "publishToMavenLocal"))
+        status(cyan("  … Uploading stack-catalog and stack-bom"))
         bucket.uploadStaged(staging)
-        println("stack: published stack-catalog and stack-bom $version")
+        status("")
+        stackVersion = version
+        log(Level.Normal, "${green("✔")} stack: published stack-catalog and stack-bom $version")
         lap("stack: published")
     }
+}
+
+/** Red for a major, yellow for a minor, green for a patch, magenta for a module released for the first time. */
+fun colorOf(bump: Bump?): (String) -> String = when (bump) {
+    null -> ::magenta
+    Bump.Major -> ::red
+    Bump.Minor -> ::yellow
+    Bump.Patch -> ::green
 }

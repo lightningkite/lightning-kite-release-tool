@@ -12,6 +12,9 @@ class LocalRelease(private val workspace: Workspace, private val tests: Boolean,
     /** Modules this run built whose new ABI breaks what was built against their last local build. */
     private val broken = mutableSetOf<Coordinate>()
 
+    /** The modules this run built, by repo, for the summary at the end. */
+    private val built = mutableMapOf<String, List<Module>>()
+
     private fun recordFile(module: Module) = mavenLocal.resolve("${module.mavenPath("local")}-release.properties")
     private fun abiFile(module: Module) = mavenLocal.resolve("${module.mavenPath("local")}-abi.txt")
 
@@ -21,7 +24,9 @@ class LocalRelease(private val workspace: Workspace, private val tests: Boolean,
         val unknown = rebuild.filter { name -> converted.none { (repo, modules) -> repo.name == name || modules.any { it.isNamed(name) } } }
         if (unknown.isNotEmpty()) throw UserError("--rebuild: there is no repo or module named ${unknown.joinToString()}")
         var anythingReleased = false
-        for ((repo, modules) in converted) {
+        for ((index, entry) in converted.withIndex()) {
+            val (repo, modules) = entry
+            log(Level.Normal, "\n${bold(cyan("▸ ${repo.name}"))} ${dim("(${index + 1}/${converted.size})")}")
             try {
                 if (releaseRepo(repo, modules)) anythingReleased = true
             } finally {
@@ -29,7 +34,12 @@ class LocalRelease(private val workspace: Workspace, private val tests: Boolean,
             }
         }
         if (publishStack(converted.map { (repo, _) -> repo })) anythingReleased = true
-        if (!anythingReleased) println("Nothing to release.")
+
+        val time = dim("(${sinceStart().short()})")
+        if (!anythingReleased) return log(Level.Quiet, "\n${badge("UP TO DATE", 42)} Nothing to release. $time")
+        log(Level.Quiet, "\n${badge("PUBLISHED", 42)} ${built.values.sumOf { it.size }} modules into mavenLocal at version `local`. $time")
+        val width = built.keys.maxOfOrNull { it.length } ?: 0
+        for ((repo, modules) in built) log(Level.Quiet, "  ${bold(repo.padEnd(width))}  ${modules.joinToString { it.artifact }}")
     }
 
     /** Builds what changed in [repo], and its catalog when that is out of date.  False when nothing was published. */
@@ -70,13 +80,17 @@ class LocalRelease(private val workspace: Workspace, private val tests: Boolean,
         val catalog = mavenLocal.resolve(catalogFile(repo.name, "local"))
         val listed = if (catalog.isFile) Catalog.parse(catalog.readText()).versions() else mapOf()
         val catalogStale = modules.any { listed[it.coordinate] != "local" }
-        if (toBuild.isEmpty() && !catalogStale) return false
+        if (toBuild.isEmpty() && !catalogStale) {
+            log(Level.Normal, dim("  unchanged"))
+            return false
+        }
 
-        for (module in toBuild) println("  ${module.coordinate} → local: ${causes.getValue(module).joinToString("; ")}")
+        for (module in toBuild) log(Level.Normal, "  ${module.coordinate} → local: ${causes.getValue(module).joinToString("; ")}")
         // Every module, not only the ones being built: the catalog names them all.
         for (module in modules) journal.edit(module.propertiesFile, withVersion(module.propertiesFile.readText(), "local"))
         val previousAbi = toBuild.associateWith { abiFile(it).takeIf { file -> file.isFile }?.readText() }
-        workspace.gradle(repo.directory, buildList {
+        val step = if (toBuild.isEmpty()) "Publish of the catalog" else "${if (tests) "Tests and build" else "Build"} of ${toBuild.size} modules"
+        workspace.gradle(repo.directory, step, buildList {
             if (tests) for (module in toBuild) if (module.directory.resolve("src/test").isDirectory) add(module.task("test"))
             for (module in toBuild) {
                 add(module.task("publishToMavenLocal"))
@@ -93,12 +107,13 @@ class LocalRelease(private val workspace: Workspace, private val tests: Boolean,
             // A target this machine can't build (iOS with a cinterop, off a Mac) isn't published, though the root module
             // still names it.  Locally that only matters to builds for that target, so it is skipped with a note.
             val dependencies = publishedDependencies(mavenLocal, module, "local") { artifact ->
-                println("  ${module.coordinate}: $artifact wasn't built on this machine, so it isn't in mavenLocal")
+                warn("${module.coordinate}: $artifact wasn't built on this machine, so it isn't in mavenLocal")
             }
             recordFile(module).writeText(ReleaseRecord(hashes.getValue(module), buildLogicHash, gitCommit = null, dependencies).render())
             abiFile(module).writeText(abi)
         }
-        println("${repo.name}: published to mavenLocal ${toBuild.joinToString { it.artifact }.ifEmpty { "its catalog" }}")
+        if (toBuild.isNotEmpty()) built[repo.name] = toBuild
+        log(Level.Normal, "${green("✔")} ${repo.name}: published to mavenLocal ${toBuild.joinToString { it.artifact }.ifEmpty { "its catalog" }}")
         return true
     }
 
@@ -107,8 +122,9 @@ class LocalRelease(private val workspace: Workspace, private val tests: Boolean,
         val merged = mergeCatalogs(repos.map { repo -> Catalog.parse(mavenLocal.resolve(catalogFile(repo.name, "local")).readText()) })
         val previous = mavenLocal.resolve(stackCatalogFile("local")).takeIf { it.isFile }?.let { Catalog.parse(it.readText()).versions() - stackBom }
         if (previous == merged.versions()) return false
-        publishStackProject(workspace, merged, "local", listOf("publishToMavenLocal"))
-        println("stack: published stack-catalog and stack-bom local")
+        log(Level.Normal, "\n${bold(cyan("▸ stack"))}")
+        publishStackProject(workspace, "Build of stack-catalog and stack-bom", merged, "local", listOf("publishToMavenLocal"))
+        log(Level.Normal, "${green("✔")} stack: published stack-catalog and stack-bom local")
         return true
     }
 }

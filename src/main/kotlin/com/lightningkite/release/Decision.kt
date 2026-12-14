@@ -53,7 +53,7 @@ fun dependencyCauses(record: ReleaseRecord, currentVersion: (Coordinate) -> Stri
         }
     }
 
-data class Decision(val version: Version, val causes: List<String>)
+data class Decision(val version: Version, val causes: List<Cause>)
 
 /**
  * The module's next release, or null when it is unchanged since [lastRelease].  [abi] is null when the module's own
@@ -66,7 +66,7 @@ fun decide(
     currentVersion: (Coordinate) -> String?,
     rebuild: Boolean,
 ): Decision? {
-    if (lastRelease == null) return Decision(written, listOf("never released"))
+    if (lastRelease == null) return Decision(written, listOf(Cause(Bump.Major, "never released")))
     val last = lastRelease.version
     val record = lastRelease.record
     val causes = buildList {
@@ -83,9 +83,9 @@ fun decide(
     return when {
         // The written version is a floor, not an override, so a version left in the file by an interrupted release
         // can't hide a break made afterwards.
-        bump != null -> Decision(maxOf(written, last.bumped(bump)), causes.map { it.text })
+        bump != null -> Decision(maxOf(written, last.bumped(bump)), causes)
         // A person starting an epoch or declaring a source break, or a release that was committed but never uploaded.
-        written > last -> Decision(written, listOf("$written is written but not released"))
+        written > last -> Decision(written, listOf(Cause(written.bumpFrom(last), "$written is written but not released")))
         else -> null
     }
 }

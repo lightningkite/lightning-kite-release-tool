@@ -7,4 +7,6 @@ if [ ! -x "$bin" ] || [ -n "$(find src build.gradle.kts -newer "$bin" -print -qu
   ./gradlew $LK_GRADLE_ARGS -q installDist || exit 1
   touch "$bin"
 fi
+# The JVM can't reliably tell whether stdout is a terminal, so colors and progress are switched on from here.
+[ -t 1 ] && export LK_COLOR=1
 exec "$bin" "$@"

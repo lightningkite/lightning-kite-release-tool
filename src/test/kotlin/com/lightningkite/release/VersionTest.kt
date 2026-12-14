@@ -19,6 +19,12 @@ class VersionTest {
     }
 
     @Test
+    fun bumpFromIsTheLargestPartThatMoved() {
+        for (bump in Bump.entries) assertEquals(bump, last.bumped(bump).bumpFrom(last))
+        assertEquals(Bump.Major, Version(8000, 0, 0).bumpFrom(last))
+    }
+
+    @Test
     fun onlyPlainVersionsParse() {
         assertEquals(last, Version.parseOrNull("7003.2.1"))
         assertNull(Version.parseOrNull("7003.2.1-local"))

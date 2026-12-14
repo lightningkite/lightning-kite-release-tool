@@ -14,6 +14,13 @@ data class Version(val major: Int, val minor: Int, val patch: Int) : Comparable<
         Bump.Patch -> Version(major, minor, patch + 1)
     }
 
+    /** The bump that leads from [previous] to this version. */
+    fun bumpFrom(previous: Version): Bump = when {
+        major != previous.major -> Bump.Major
+        minor != previous.minor -> Bump.Minor
+        else -> Bump.Patch
+    }
+
     companion object {
         /** Null for anything that isn't a plain `major.minor.patch`, such as prereleases and `-local` builds. */
         fun parseOrNull(text: String): Version? =

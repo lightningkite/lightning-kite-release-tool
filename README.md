@@ -22,9 +22,14 @@ checked out next to this project too.
 
 `./lk` alone lists the commands; `./lk <command> --help` shows one.
 
-Only modules that will be published are printed.  Gradle's output goes to `build/lk-output/gradle.log` (a failure
-prints its tail), and a changed ABI is diffed in `build/lk-output/abi/<group>/<artifact>.diff`.  Each command
-replaces what the last one left there.
+Each repo is printed as it is walked, with the modules that will be published, their new versions and why, and each
+Gradle step as it runs.  A run ends with a green banner and every version change by repo (a major with what caused
+it), or a red one with the compiler errors, failed tests and Gradle's explanation.  `--quiet` prints only the end,
+`--verbose` adds each Gradle command, and `--debug` adds Gradle's whole output and the time each step took.
+
+Gradle's output goes to `build/lk-output/gradle.log`, warnings (the tool's own and the Kotlin compiler's) to
+`build/lk-output/problems-report.txt`, and a changed ABI is diffed in `build/lk-output/abi/<group>/<artifact>.diff`.
+Each command replaces what the last one left there.
 
 ## A public release
 
@@ -53,8 +58,9 @@ then release again.
 ## Working on the tool
 
 To rehearse a public release without S3, add `--buckets <directory>` to `plan`, `release --public`, `pin` or `docs`: `s3://<bucket>` becomes `<directory>/<bucket>`.
-`LK_GRADLE_ARGS` adds arguments to every Gradle run the tool starts (`--offline`, for instance).  `LK_TIMING=1`
-prints `⏱` lines to stderr that time each step; a run with nothing changed should take a few seconds.
+`LK_GRADLE_ARGS` adds arguments to every Gradle run the tool starts (`--offline`, for instance).  `--debug` prints
+`⏱` lines to stderr that time each step; a run with nothing changed should take a few seconds.  Colors and the
+progress line are on when stdout is a terminal and `NO_COLOR` is unset.
 
 `./gradlew test` runs the tool's tests; the end-to-end one runs real Gradle against two fixture repos and takes a
 few minutes.
