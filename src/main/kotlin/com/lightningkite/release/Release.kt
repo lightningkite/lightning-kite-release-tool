@@ -295,8 +295,9 @@ class PublicRelease(
     }
 
     /**
-     * Prints every version change of the run by repo, with what caused each major, under a banner that says how
-     * the run ended.
+     * Prints every version change of the run under a banner that says how the run ended.  A module released only
+     * because modules it depends on were is drawn as a branch under the first of them; every other module is a
+     * root, listed under its repo with what caused its major.
      */
     private fun printSummary(anythingToRelease: Boolean) {
         val modules = summary.values.sumOf { it.size }
@@ -306,26 +307,57 @@ class PublicRelease(
             else -> "${badge("RELEASED", 42)} $modules modules in ${summary.size} repos."
         }
         log(Level.Quiet, "\n$headline ${dim("(${sinceStart().short()})")}")
-        val width = summary.values.flatten().maxOfOrNull { it.module.artifact.length } ?: 0
-        val versionWidth = summary.values.flatten().maxOfOrNull { it.state.last?.version?.toString()?.length ?: 0 } ?: 0
+
+        val repoOf = summary.flatMap { (repo, planned) -> planned.map { it.module.coordinate to repo } }.toMap()
+        fun causes(module: Planned) = checkNotNull(module.decision).causes
+        /** The dependency that caused [module]'s biggest bump, when every cause is a dependency released in this run. */
+        fun parent(module: Planned): Coordinate? {
+            val causes = causes(module)
+            if (causes.isEmpty() || causes.any { it.dependency == null || it.dependency !in repoOf }) return null
+            return causes.maxBy { it.bump }.dependency
+        }
+        val children = summary.values.flatten().groupBy { parent(it) }
+
+        fun line(module: Planned, parentRepo: String?): String {
+            val last = module.state.last?.version
+            val bump = last?.let { module.version.bumpFrom(it) }
+            val label = when (bump) {
+                null -> "new  "
+                Bump.Major -> "MAJOR"
+                Bump.Minor -> "minor"
+                Bump.Patch -> "patch"
+            }
+            val color = colorOf(bump)
+            val repo = repoOf.getValue(module.module.coordinate)
+            val elsewhere = if (parentRepo != null && parentRepo != repo) dim(" ($repo)") else ""
+            return "${color(label)}  ${module.module.artifact}$elsewhere  ${dim(last?.toString() ?: "")} → ${color(module.version.toString())}"
+        }
+        fun printBranches(coordinate: Coordinate, indent: String) {
+            val branches = children[coordinate].orEmpty()
+            for ((index, child) in branches.withIndex()) {
+                val lastBranch = index == branches.lastIndex
+                val others = causes(child).mapNotNull { it.dependency }.distinct() - coordinate
+                val also = if (others.isEmpty()) "" else dim("  also ${others.joinToString { it.substringAfter(':') }}")
+                log(Level.Quiet, "$indent${dim(if (lastBranch) "└─ " else "├─ ")}${line(child, repoOf.getValue(coordinate))}$also")
+                printBranches(child.module.coordinate, indent + dim(if (lastBranch) "   " else "│  "))
+            }
+        }
+
         for ((repo, planned) in summary) {
+            val roots = planned.filter { parent(it) == null }
+            if (roots.isEmpty()) continue
             log(Level.Quiet, "\n  ${bold(repo)}")
-            for (module in planned) {
-                val last = module.state.last?.version
-                val bump = last?.let { module.version.bumpFrom(it) }
-                val label = when (bump) {
-                    null -> "new  "
-                    Bump.Major -> "MAJOR"
-                    Bump.Minor -> "minor"
-                    Bump.Patch -> "patch"
+            for (root in roots) {
+                log(Level.Quiet, "    ${line(root, parentRepo = null)}")
+                val bar = dim(if (children[root.module.coordinate].isNullOrEmpty()) " " else "│")
+                val last = root.state.last?.version
+                if (last != null && root.version.bumpFrom(last) == Bump.Major) {
+                    // Claude: a hand-written major has only the cause "written but not released", which is the major one.
+                    for (cause in causes(root).filter { it.bump == Bump.Major }) log(Level.Quiet, "    $bar      ${red("↳")} ${cause.text}")
+                    val abi = root.abi
+                    if (abi != null && abi.change == AbiChange.Broken) log(Level.Quiet, "    $bar        ${dim(abi.summary())}")
                 }
-                val color = colorOf(bump)
-                log(Level.Quiet, "    ${color(label)}  ${module.module.artifact.padEnd(width)}  ${dim((last?.toString() ?: "").padStart(versionWidth))} → ${color(module.version.toString())}")
-                if (bump != Bump.Major) continue
-                // Claude: a hand-written major has only the cause "written but not released", which is the major one.
-                for (cause in checkNotNull(module.decision).causes.filter { it.bump == Bump.Major }) log(Level.Quiet, "           ${red("↳")} ${cause.text}")
-                val abi = module.abi
-                if (abi != null && abi.change == AbiChange.Broken) log(Level.Quiet, dim("             ${abi.summary()}"))
+                printBranches(root.module.coordinate, "    ")
             }
         }
         stackVersion?.let { log(Level.Quiet, "\n  ${bold("stack-catalog")} ${green(it)}  ${dim("put this version into the apps' settings.gradle.kts")}") }

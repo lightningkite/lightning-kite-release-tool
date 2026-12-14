@@ -273,10 +273,12 @@ class EndToEndTest {
         val abiDiff = tool.resolve("build/lk-output/abi/com.example.up/base.diff")
         assertTrue(output.any { it == "    removed or changed in Base; added in Base: $abiDiff" }, output.joinToString("\n"))
         assertTrue("- \tpublic final fun a ()I" in abiDiff.readText(), abiDiff.readText())
-        // The summary names each major's cause.
-        assertTrue(output.any { it.trim().startsWith("MAJOR") && " base " in it }, output.joinToString("\n"))
+        // The summary names the break's cause, and draws what it cascaded into as branches under it.
+        assertTrue(output.any { it.trim().startsWith("MAJOR  base ") }, output.joinToString("\n"))
         assertTrue(output.any { "↳ ABI lines removed or changed" in it }, output.joinToString("\n"))
-        assertTrue(output.any { "↳ api dependency com.example.up:base 1000.1.0 → 1001.0.0" in it }, output.joinToString("\n"))
+        assertTrue(output.any { "├─ patch  impl " in it }, output.joinToString("\n"))
+        assertTrue(output.any { "─ MAJOR  app (down) " in it }, output.joinToString("\n"))
+        assertFalse(output.any { "↳ api dependency" in it }, output.joinToString("\n"))
         assertEquals("1001.0.0", latest("com.example.up:base"))
         assertEquals("1001.0.0", latest("com.example.up:util"))
         assertEquals("1000.0.1", latest("com.example.up:impl"))

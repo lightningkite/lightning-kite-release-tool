@@ -39,7 +39,8 @@ data class ReleaseRecord(
 /** A module's release: its version and what it was made from. */
 class Release(val version: Version, val record: ReleaseRecord)
 
-data class Cause(val bump: Bump, val text: String)
+/** Why a module is released, and how big a bump that calls for.  [dependency] is set when the cause is a dependency's new major. */
+data class Cause(val bump: Bump, val text: String, val dependency: Coordinate? = null)
 
 /** Why a module must be released again although its own files are as they were at [record]. */
 fun dependencyCauses(record: ReleaseRecord, currentVersion: (Coordinate) -> String?): List<Cause> =
@@ -47,9 +48,9 @@ fun dependencyCauses(record: ReleaseRecord, currentVersion: (Coordinate) -> Stri
         val current = currentVersion(coordinate) ?: return@mapNotNull null
         if (!isMajorMove(dependency.version, current)) return@mapNotNull null
         when (dependency.scope) {
-            Scope.Api -> Cause(Bump.Major, "api dependency $coordinate ${dependency.version} → $current")
+            Scope.Api -> Cause(Bump.Major, "api dependency $coordinate ${dependency.version} → $current", coordinate)
             // Must be rebuilt against it, but its own users don't see it.
-            Scope.Implementation -> Cause(Bump.Patch, "implementation dependency $coordinate ${dependency.version} → $current")
+            Scope.Implementation -> Cause(Bump.Patch, "implementation dependency $coordinate ${dependency.version} → $current", coordinate)
         }
     }
 
